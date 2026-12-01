@@ -1,9 +1,11 @@
 // ══════════════════════════════════════════════════════════════
-//  bot-server.js — internal-only API for the web panel
-//  Binds to 127.0.0.1 ONLY. Never expose publicly.
+//  bot-server.js — internal API for the web panel (Render Ready)
 // ══════════════════════════════════════════════════════════════
 
 "use strict";
+
+// Load .env variables
+require("dotenv").config();
 
 const express = require("express");
 const crypto = require("crypto");
@@ -23,8 +25,9 @@ if (INTERNAL_KEY.length < 16) {
   process.exit(1);
 }
 
-const PORT = Number(process.env.BOT_PORT || 4000);
-const HOST = process.env.BOT_HOST || "127.0.0.1";
+// ✅ FIX: Render dynamically assigns a PORT and requires binding to 0.0.0.0
+const PORT = Number(process.env.PORT || process.env.BOT_PORT || 4000);
+const HOST = process.env.HOST || process.env.BOT_HOST || "0.0.0.0";
 
 // ── app ───────────────────────────────────────────────────
 const app = express();
