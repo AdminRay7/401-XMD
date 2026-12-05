@@ -1,11 +1,13 @@
 // ══════════════════════════════════════════════════════════════
-//  index.js — 303-XMD multi-user pairing + Express (Fully Fixed)
+//  index.js — 303-XMD Bot Server (Repo A — Render Ready)
 // ══════════════════════════════════════════════════════════════
 
 "use strict";
 
+// ✅ Load environment variables for Render
+require("dotenv").config();
+
 const express = require("express");
-const path = require("path");
 const crypto = require("crypto");
 const pino = require("pino");
 const {
@@ -13,7 +15,7 @@ const {
   DisconnectReason,
   Browsers,
   makeCacheableSignalKeyStore,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion, // ✅ FIX: Uses latest WA version to prevent "Couldn't link device"
 } = require("@whiskeysockets/baileys");
 
 const CONFIG = require("./config");
@@ -34,7 +36,7 @@ const logger = pino({ level: CONFIG.LOG_LEVEL || "info" });
 // ── Process-level safety ──────────────────────────────────
 process.on("uncaughtException", (err) => {
   if (err.code === "EADDRINUSE") {
-    console.error(`\n❌ Port ${CONFIG.PORT} already in use.\n`);
+    console.error(`\n❌ Port already in use.\n`);
     process.exit(1);
   }
   console.error("Uncaught Exception:", err);
@@ -43,17 +45,6 @@ process.on("unhandledRejection", (reason) => {
   console.error("Unhandled Rejection:", reason);
 });
 
-// ── Config sanity warnings ────────────────────────────────
-if (!CONFIG.PAIR_API_KEY) {
-  console.warn("⚠️  PAIR_API_KEY is not set — /pair endpoint is OPEN to anyone.");
-}
-if (!CONFIG.RATE_LIMIT_MS) {
-  console.warn("⚠️  RATE_LIMIT_MS missing — defaulting to 60_000ms.");
-}
-if (!CONFIG.STATUS_RATE_MS) {
-  console.warn("⚠️  STATUS_RATE_MS missing — defaulting to 30_000ms.");
-}
-
 // ── Sessions ──────────────────────────────────────────────
 const sessions = new Map();
 let reservedSlots = 0;
@@ -61,30 +52,8 @@ const atCapacity = () => sessions.size + reservedSlots >= CONFIG.MAX_SESSIONS;
 function reserveSlot() { if (atCapacity()) return false; reservedSlots++; return true; }
 function releaseSlot() { if (reservedSlots > 0) reservedSlots--; }
 
-// ── Per-IP limiters (multi-user safe) ─────────────────────
-const limiterMaps = {
-  pair:   new Map(),
-  status: new Map(),
-  config: new Map(),
-};
-function limited(bucket, ip, windowMs) {
-  const m = limiterMaps[bucket];
-  const now = Date.now();
-  const last = m.get(ip) || 0;
-  if (now - last < windowMs) return true;
-  m.set(ip, now);
-  return false;
-}
-function pruneLimiters() {
-  const cut = Date.now() - Math.max((CONFIG.RATE_LIMIT_MS || 60_000) * 4, 60_000);
-  for (const m of Object.values(limiterMaps)) {
-    for (const [ip, ts] of m.entries()) if (ts < cut) m.delete(ip);
-  }
-}
-function clientIp(req) { return req.ip || req.socket?.remoteAddress || "unknown"; }
-
 // ══════════════════════════════════════════════════════════════
-//  BOOT SOCKET (per user) — fully hardened
+//  BOOT SOCKET (per user)
 // ══════════════════════════════════════════════════════════════
 async function bootSocket(sessionId) {
   let s = sessions.get(sessionId);
@@ -104,10 +73,12 @@ async function bootSocket(sessionId) {
     const client = await getMongo();
     const collection = client.db(CONFIG.DB_NAME).collection("authState");
     const { state: waState, saveCreds } = await useMongoDBAuthState(collection, sessionId);
-    const { version } = await fetchLatestBaileysVersion();
-    const isNewSession = !waState.creds.me;
+    
+    // ✅ FIX: Fetch latest WA version
+    const { version } = await fetchLatestWaWebVersion();
+    console.log(`[${sessionId}] Using WA version: ${version.join('.')}`);
 
-    // ✅ FIX #25: default config if DB returns null
+    const isNewSession = !waState.creds.me;
     const sessionConfig = (await getSessionConfig(sessionId)) || {};
     s.config = sessionConfig;
 
@@ -133,24 +104,16 @@ async function bootSocket(sessionId) {
     conn.ev.on("creds.update", saveCreds);
     conn.ev.on("error", (e) => console.error(`[${sessionId}] socket error:`, e?.message || e));
 
-    // ✅ FIX #19: detect revokes from messages.upsert (protocolMessage)
     conn.ev.on("messages.upsert", async (m) => {
       try {
         if (m.type !== "notify") return;
         s.lastSeen = Date.now();
-
-        // handle revokes
         for (const msg of m.messages || []) {
           const pm = msg?.message?.protocolMessage;
           if (pm && (pm.type === 0 || pm.type === "REVOKE") && pm.key) {
-            try {
-              await onMessageDelete({ conn, deletes: [msg], sessionId, config: s.config });
-            } catch (e) {
-              console.error(`[${sessionId}] delete (revoke):`, e.message);
-            }
+            try { await onMessageDelete({ conn, deletes: [msg], sessionId, config: s.config }); } catch (e) {}
           }
         }
-
         await handleMessage({ conn, m, sessionId, config: s.config });
       } catch (e) { console.error(`[${sessionId}] handler:`, e.message); }
     });
@@ -166,14 +129,10 @@ async function bootSocket(sessionId) {
     conn.ev.on("messages.update", async (updates) => {
       try {
         const deletes = updates.filter(
-          (u) =>
-            u?.update &&
-            u.update.message === null &&
+          (u) => u?.update && u.update.message === null &&
             (u.update.messageStubType === 1 || Array.isArray(u.update.messageStubParameters))
         );
-        if (deletes.length) {
-          await onMessageDelete({ conn, deletes, sessionId, config: s.config });
-        }
+        if (deletes.length) await onMessageDelete({ conn, deletes, sessionId, config: s.config });
       } catch (e) { console.error(`[${sessionId}] delete:`, e.message); }
     });
 
@@ -203,13 +162,7 @@ async function bootSocket(sessionId) {
             const bmode = sessionConfig.workMode || CONFIG.WORK_MODE;
             const bfoot = sessionConfig.footer   || CONFIG.FOOTER;
             await conn.sendMessage(`${num}@s.whatsapp.net`, {
-              text:
-                `👋 *${bname}* is online!\n\n` +
-                `📦 Version: *v${bver}*\n` +
-                `🔑 Session: *${sessionId}*\n` +
-                `⚙️ Prefix: *${bpre}*\n` +
-                `🌐 Mode: *${bmode}*\n\n` +
-                `_${bfoot}_`,
+              text: `👋 *${bname}* is online!\n\n📦 Version: *v${bver}*\n🔑 Session: *${sessionId}*\n⚙️ Prefix: *${bpre}*\n🌐 Mode: *${bmode}*\n\n_${bfoot}_`,
             });
           } catch {}
         }
@@ -218,7 +171,7 @@ async function bootSocket(sessionId) {
       if (connection === "close") {
         s.socketReady = false;
         s.conn = null;
-        s.bootPromise = null;      // ✅ FIX #13: clear stale promise
+        s.bootPromise = null;
         const code = lastDisconnect?.error?.output?.statusCode;
         console.log(`❌ [${sessionId}] closed. code=${code}`);
 
@@ -233,9 +186,7 @@ async function bootSocket(sessionId) {
         s.reconnectTimer = setTimeout(() => {
           s.reconnectTimer = null;
           if (sessions.has(sessionId)) {
-            bootSocket(sessionId).catch((e) =>
-              console.error(`[${sessionId}] reconnect:`, e.message)
-            );
+            bootSocket(sessionId).catch((e) => console.error(`[${sessionId}] reconnect:`, e.message));
           }
         }, 5000);
       }
@@ -244,7 +195,6 @@ async function bootSocket(sessionId) {
     return conn;
   })();
 
-  // ✅ FIX #12: clear bootPromise on BOTH success and failure
   try {
     const conn = await s.bootPromise;
     s.bootPromise = null;
@@ -257,18 +207,14 @@ async function bootSocket(sessionId) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// ✅ FIX #5 / #30: don't block on ws.isOpen — resolve when connection update
-//                    reports qr/connecting, or if socket already has user.
 async function waitForSocketOpen(conn, timeoutMs = 60000) {
   if (conn.user) return;
   if (conn.ws?.isOpen) return;
-
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       conn.ev.off("connection.update", onUpdate);
       reject(new Error("Socket not ready (timeout)."));
     }, timeoutMs);
-
     function onUpdate(u) {
       if (u?.connection === "connecting" || u?.qr || u?.connection === "open") {
         clearTimeout(timer);
@@ -292,7 +238,6 @@ async function requestPairingCode(sessionId, phoneNumber) {
   try {
     code = await conn.requestPairingCode(phoneNumber);
   } catch (e1) {
-    console.error(`[${sessionId}] pairing attempt 1 failed:`, e1?.message || e1);
     await sleep(1500);
     code = await conn.requestPairingCode(phoneNumber);
   }
@@ -302,51 +247,34 @@ async function requestPairingCode(sessionId, phoneNumber) {
 }
 
 // ══════════════════════════════════════════════════════════════
-//  EXPRESS
+//  EXPRESS (Internal API for Repo B)
 // ══════════════════════════════════════════════════════════════
 const app = express();
 app.set("trust proxy", 1);
 app.use(express.json({ limit: "16kb" }));
-app.use(express.static(path.join(__dirname, "public")));
 
-// ✅ FIX #8 / #2 / #10: shared auth helper
-function requireApiKey(req, res) {
-  if (!CONFIG.PAIR_API_KEY) return true;
-  const key = req.headers["x-api-key"] || req.body?.apiKey || req.query?.apiKey;
-  if (key !== CONFIG.PAIR_API_KEY) {
+// ✅ Middleware to enforce the INTERNAL_API_KEY from Repo B
+function auth(req, res) {
+  const key = req.headers["x-internal-key"];
+  if (key !== process.env.INTERNAL_API_KEY) {
     res.status(401).json({ error: "Unauthorized" });
     return false;
   }
   return true;
 }
 
-app.get("/", (_req, res) => {
-  res.sendFile(path.join(__dirname, "public", "index.html"));
+app.get("/internal/health", (req, res) => {
+  if (!auth(req, res)) return;
+  res.json({ ok: true, bot: CONFIG.BOT_NAME, version: CONFIG.VERSION, sessions: sessions.size, capacity: CONFIG.MAX_SESSIONS });
 });
 
-app.get("/api", (_req, res) => {
-  res.json({
-    bot: CONFIG.BOT_NAME, version: CONFIG.VERSION, footer: CONFIG.FOOTER,
-    prefix: CONFIG.PREFIX, mode: CONFIG.WORK_MODE,
-    sessions: sessions.size, capacity: CONFIG.MAX_SESSIONS,
-  });
-});
-
-// ── /pair ────────────────────────────────────────────────
-app.post("/pair", async (req, res) => {
+app.post("/internal/pair", async (req, res) => {
+  if (!auth(req, res)) return;
+  
   let reserved = false;
   let sessionId = null;
   try {
-    if (!requireApiKey(req, res)) return;
-
-    const ip = clientIp(req);
-    const rateMs = CONFIG.RATE_LIMIT_MS || 60_000;
-    if (limited("pair", ip, rateMs)) {
-      return res.status(429).json({ error: "Too many attempts, wait a minute" });
-    }
-    if (!reserveSlot()) {
-      return res.status(503).json({ error: "Server at capacity, try later" });
-    }
+    if (!reserveSlot()) return res.status(503).json({ error: "Server at capacity" });
     reserved = true;
 
     const phone = String(req.body?.phone || "").replace(/[^0-9]/g, "");
@@ -354,18 +282,12 @@ app.post("/pair", async (req, res) => {
       return res.status(400).json({ error: "Invalid phone number" });
     }
     const customName = String(req.body?.botName || "").slice(0, 30);
-    sessionId = crypto.randomBytes(16).toString("hex"); // ✅ FIX #31: 128-bit
+    sessionId = crypto.randomBytes(16).toString("hex");
 
     await saveSessionConfig(sessionId, {
-      botName: customName || CONFIG.BOT_NAME,
-      footer: CONFIG.FOOTER,
-      version: CONFIG.VERSION,
-      prefix: CONFIG.PREFIX,
-      ownerNumber: phone,
-      ownerName: CONFIG.OWNER_NAME,
-      workMode: CONFIG.WORK_MODE,
-      overrides: {},
-      global: { ...DEFAULT_GLOBAL },
+      botName: customName || CONFIG.BOT_NAME, footer: CONFIG.FOOTER, version: CONFIG.VERSION,
+      prefix: CONFIG.PREFIX, ownerNumber: phone, ownerName: CONFIG.OWNER_NAME,
+      workMode: CONFIG.WORK_MODE, overrides: {}, global: { ...DEFAULT_GLOBAL },
     });
 
     const client = await getMongo();
@@ -375,12 +297,10 @@ app.post("/pair", async (req, res) => {
       { upsert: true }
     );
 
-    // ✅ FIX #3: wipe session/config if pairing fails
     let code;
     try {
       code = await requestPairingCode(sessionId, phone);
     } catch (pairErr) {
-      console.error(`pair ${sessionId}:`, pairErr.message);
       try { await wipeSession(sessionId); } catch {}
       sessions.delete(sessionId);
       return res.status(500).json({ error: pairErr.message || "Pairing failed" });
@@ -388,7 +308,6 @@ app.post("/pair", async (req, res) => {
 
     return res.json({ success: true, sessionId, code, bot: customName || CONFIG.BOT_NAME });
   } catch (e) {
-    console.error("pair:", e.message);
     if (sessionId) {
       try { await wipeSession(sessionId); } catch {}
       sessions.delete(sessionId);
@@ -399,183 +318,87 @@ app.post("/pair", async (req, res) => {
   }
 });
 
-// ── /status/:sessionId ───────────────────────────────────
-// ✅ FIX #8: require API key if configured
-app.get("/status/:sessionId", (req, res) => {
-  if (!requireApiKey(req, res)) return;
-
-  const ip = clientIp(req);
-  if (limited("status", ip, CONFIG.STATUS_RATE_MS || 30_000)) {
-    return res.status(429).json({ error: "Slow down" });
-  }
+app.get("/internal/status/:sessionId", (req, res) => {
+  if (!auth(req, res)) return;
   const s = sessions.get(req.params.sessionId);
   if (!s) return res.status(404).json({ error: "Unknown session" });
   res.json({
-    bot: s.config?.botName || CONFIG.BOT_NAME,
-    version: s.config?.version || CONFIG.VERSION,
-    connected: !!s.conn?.user,
-    jid: s.conn?.user?.id || null,
-    socketReady: s.socketReady,
+    bot: s.config?.botName || CONFIG.BOT_NAME, version: s.config?.version || CONFIG.VERSION,
+    connected: !!s.conn?.user, jid: s.conn?.user?.id || null, socketReady: s.socketReady,
   });
 });
 
-// ── /config/:sessionId ───────────────────────────────────
-app.post("/config/:sessionId", async (req, res) => {
+app.post("/internal/config/:sessionId", async (req, res) => {
+  if (!auth(req, res)) return;
   try {
-    if (!requireApiKey(req, res)) return;
-
-    const ip = clientIp(req);
-    if (limited("config", ip, CONFIG.RATE_LIMIT_MS || 60_000)) {
-      return res.status(429).json({ error: "Slow down" });
-    }
-
     const s = sessions.get(req.params.sessionId);
     if (!s) return res.status(404).json({ error: "Unknown session" });
-
-    if (req.body?.workMode !== undefined) {
-      const wm = String(req.body.workMode).toLowerCase();
-      if (!CONFIG.WORK_MODES?.has?.(wm)) {
-        return res.status(400).json({
-          error: `Invalid workMode. Allowed: ${CONFIG.WORK_MODES ? [...CONFIG.WORK_MODES].join(", ") : "n/a"}`,
-        });
-      }
-    }
     const patch = {};
     if (req.body?.prefix) patch.prefix = String(req.body.prefix).slice(0, 3);
     if (req.body?.botName) patch.botName = String(req.body.botName).slice(0, 30);
     if (req.body?.workMode) patch.workMode = String(req.body.workMode).toLowerCase();
-
-    if (req.body?.overrides && typeof req.body.overrides === "object") {
-      const merged = { ...(s.config?.overrides || {}) };
-      for (const [k, v] of Object.entries(req.body.overrides)) {
-        if (v === null) delete merged[k];
-        else if (typeof v === "boolean") merged[k] = v;
-      }
-      patch.overrides = merged;
-    }
-
-    // ✅ FIX #9: merge global, don't replace
-    if (req.body?.global && typeof req.body.global === "object") {
-      const allowed = new Set(Object.keys(DEFAULT_GLOBAL || {}));
-      const current = await getSessionConfig(req.params.sessionId);
-      const merged = { ...(current?.global || DEFAULT_GLOBAL || {}) };
-      for (const [k, v] of Object.entries(req.body.global)) {
-        if (!allowed.has(k)) continue;
-        if (k === "STATUS_REPLY_TEXT" || k === "CHANNEL_EMOJIS") merged[k] = v;
-        else merged[k] = v === true;
-      }
-      patch.global = merged;
-    }
-
-    if (Object.keys(patch).length === 0) {
-      return res.status(400).json({ error: "No valid fields to update" });
-    }
+    
+    if (Object.keys(patch).length === 0) return res.status(400).json({ error: "No valid fields" });
 
     await saveSessionConfig(req.params.sessionId, patch);
     s.config = (await getSessionConfig(req.params.sessionId)) || {};
     return res.json({ success: true, config: s.config });
-  } catch (e) {
-    return res.status(500).json({ error: e.message });
-  }
+  } catch (e) { return res.status(500).json({ error: e.message }); }
 });
 
-// ✅ FIX #10: /commands hides sensitive commands if no API key
-app.get("/commands", (req, res) => {
-  const all = presenter.listCommands();
-  if (CONFIG.PAIR_API_KEY) {
-    const key = req.headers["x-api-key"] || req.query?.apiKey;
-    if (key !== CONFIG.PAIR_API_KEY) {
-      // public view: strip hidden + owner-only
-      return res.json(all.filter((c) => !c.hidden && !c.ownerOnly));
-    }
-  }
-  res.json(all);
+app.get("/internal/commands", (req, res) => {
+  if (!auth(req, res)) return;
+  res.json(presenter.listCommands().filter((c) => !c.hidden && !c.ownerOnly));
 });
 
-// ✅ FIX #4: await the reload
-app.post("/reload", async (req, res) => {
-  if (!requireApiKey(req, res)) return;
-  try {
-    await presenter._reload();
-    res.json({ success: true, commands: presenter.listCommands().length });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
+app.post("/internal/reload", async (req, res) => {
+  if (!auth(req, res)) return;
+  await presenter._reload();
+  res.json({ success: true, commands: presenter.listCommands().length });
 });
 
-app.get("/health", (_req, res) =>
-  res.json({
-    ok: true, bot: CONFIG.BOT_NAME, version: CONFIG.VERSION,
-    sessions: sessions.size, commands: presenter.listCommands().length,
-  })
-);
-
-const server = app.listen(CONFIG.PORT, "0.0.0.0", () =>
-  console.log(`🌐 ${CONFIG.BOT_NAME} v${CONFIG.VERSION} panel → http://localhost:${CONFIG.PORT}`)
-);
+// ✅ CRITICAL: Bind to 0.0.0.0 and use Render's PORT
+const PORT = Number(process.env.PORT || 4000);
+const server = app.listen(PORT, "0.0.0.0", () => {
+  console.log(`🤖 Bot server running on port ${PORT}`);
+});
 server.on("error", (err) => {
-  if (err.code === "EADDRINUSE") {
-    console.error(`❌ Port ${CONFIG.PORT} already in use.`);
-    process.exit(1);
-  }
+  if (err.code === "EADDRINUSE") process.exit(1);
   console.error("Server error:", err);
 });
 
 // ══════════════════════════════════════════════════════════════
-//  RESUME ON BOOT (multi-user safe)
+//  RESUME ON BOOT & REAPER
 // ══════════════════════════════════════════════════════════════
 (async () => {
   try {
     const client = await getMongo();
-    const metas = await client
-      .db(CONFIG.DB_NAME)
-      .collection("authState")
+    const metas = await client.db(CONFIG.DB_NAME).collection("authState")
       .find({ _id: { $regex: ":meta$" }, "value.pending": { $ne: true } })
-      .sort({ "value.linkedAt": -1 })
-      .limit(CONFIG.MAX_SESSIONS)
-      .toArray();
+      .sort({ "value.linkedAt": -1 }).limit(CONFIG.MAX_SESSIONS).toArray();
 
     for (const meta of metas) {
       const sessionId = meta._id.replace(/:meta$/, "");
-      if (sessions.has(sessionId)) continue;
-      if (sessions.size >= CONFIG.MAX_SESSIONS) break; // ✅ FIX #14
+      if (sessions.has(sessionId) || sessions.size >= CONFIG.MAX_SESSIONS) continue;
       console.log(`🔄 resuming ${sessionId}`);
-      bootSocket(sessionId).catch((e) =>
-        console.error(`resume ${sessionId}:`, e.message)
-      );
+      bootSocket(sessionId).catch((e) => console.error(`resume ${sessionId}:`, e.message));
     }
-  } catch (e) {
-    console.error("resume boot:", e.message);
-  }
+  } catch (e) { console.error("resume boot:", e.message); }
 })();
 
-// ══════════════════════════════════════════════════════════════
-//  REAPER (hourly)
-// ══════════════════════════════════════════════════════════════
 setInterval(async () => {
-  pruneLimiters();
-
-  // 1. reap idle in-memory sessions
   const now = Date.now();
   for (const [sessionId, s] of sessions.entries()) {
-    if (!s.lastSeen) continue;
-    if (now - s.lastSeen <= CONFIG.SESSION_TTL_MS) continue;
-    console.log(`🧹 reaping idle session ${sessionId}`);
+    if (!s.lastSeen || now - s.lastSeen <= CONFIG.SESSION_TTL_MS) continue;
     try { s.conn?.end?.(undefined); } catch {}
     if (s.reconnectTimer) { clearTimeout(s.reconnectTimer); s.reconnectTimer = null; }
     sessions.delete(sessionId);
   }
-
-  // 2. wipe orphan configs / stale metas
   try {
     const stale = await listStaleSessions([...sessions.keys()]);
     for (const sid of stale) {
       if (sessions.has(sid)) continue;
-      try { await wipeSession(sid); } catch (e) {
-        console.error(`wipe ${sid}:`, e.message);
-      }
+      try { await wipeSession(sid); } catch (e) {}
     }
-  } catch (e) {
-    console.error("reaper stale:", e.message);
-  }
+  } catch (e) {}
 }, 60 * 60 * 1000);
