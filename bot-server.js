@@ -25,9 +25,9 @@ if (INTERNAL_KEY.length < 16) {
   process.exit(1);
 }
 
-// ✅ FIX: Render dynamically assigns a PORT and requires binding to 0.0.0.0
+// ✅ CRITICAL FIX FOR RENDER: Bind to 0.0.0.0 and use Render's PORT
 const PORT = Number(process.env.PORT || process.env.BOT_PORT || 4000);
-const HOST = process.env.HOST || process.env.BOT_HOST || "0.0.0.0";
+const HOST = "0.0.0.0";
 
 // ── app ───────────────────────────────────────────────────
 const app = express();
